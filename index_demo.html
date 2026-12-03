@@ -10,6 +10,7 @@
 <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet">
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
 <script src="https://cdn.sheetjs.com/xlsx-0.20.1/package/dist/xlsx.full.min.js"></script>
+<script src="firebase-config.js"></script>
 <style>
 /* ══════════════════════════════════════════════════════════════
    NEOMORFISMO — Seguimiento Producción · Inversiones Peniel
@@ -2299,7 +2300,7 @@ function showApp() {
   document.getElementById('topbar-date').textContent = today.toLocaleDateString('es-CO', {
     weekday: 'long', day: 'numeric', month: 'long'
   });
-  const hoyISO = today.toISOString().split('T')[0];
+  const hoyISO = hoyLocalISO();   // hora de Colombia (toISOString daba la de mañana después de las 7 p. m.)
   ['f-fecha-corte','f-fecha-entrega'].forEach(id => {
     const el = document.getElementById(id);
     if (el && !el.value) el.value = hoyISO;
@@ -3177,8 +3178,9 @@ let idPendienteNuevo = null;
 // existe se sobrescribe, y el detalle (materias, trazabilidad y reempaque)
 // se borra y se vuelve a escribir. Repetirla tras una caída de internet deja
 // el pedido igual, nunca duplicado.
-async function escribirPedidoCompleto(ped, filasM, filasT, filasR) {
+async function escribirPedidoCompleto(ped, filasM, filasT, filasR, previo) {
   const fila = await sheetsFindRow(HOJA_PEDIDOS, 0, ped.id);
+  if (previo && fila < 0) throw new Error('no se encontró el pedido en la hoja (¿lo eliminaron desde otro equipo?)');
   if (fila > 0) await sheetsUpdate(`${HOJA_PEDIDOS}!A${fila}:${COL_FIN_PEDIDOS}${fila}`, [objToRow(ped, COLS_PEDIDOS)]);
   else          await sheetsAppend(RANGO_PEDIDOS, [objToRow(ped, COLS_PEDIDOS)]);
   await reemplazarDetalle(HOJA_MATERIAS,  COLS_MATERIAS,  ped.id, filasM);
@@ -3376,7 +3378,7 @@ function limpiarForm() {
    'f-pt-peso','f-pt-operacion','f-pt-sellado'
   ].forEach(id => { const el = document.getElementById(id); if (el) el.value = ''; });
 
-  const hoyISO = new Date().toISOString().split('T')[0];
+  const hoyISO = hoyLocalISO();
   document.getElementById('f-fecha-corte').value   = hoyISO;
   document.getElementById('f-fecha-entrega').value = hoyISO;
   document.getElementById('f-menu').value     = 'NO APLICA';
@@ -4562,14 +4564,9 @@ async function guardarEdicion() {
   const filasM = filasMaterias(id, mats, now);
   const filasT = filasTrazas(id, trz, now);
   const filasR = filasReempaque(id, getReempaquesEdit(), now);
-  const ok = await conBloqueo('Guardando', () => conReintentos(async () => {
-    const rowNum = await sheetsFindRow(HOJA_PEDIDOS, 0, id);
-    if (rowNum < 0) throw new Error('no se encontró el pedido en la hoja (¿lo eliminaron desde otro equipo?)');
-    await sheetsUpdate(`${HOJA_PEDIDOS}!A${rowNum}:${COL_FIN_PEDIDOS}${rowNum}`, [objToRow(pedidoObj, COLS_PEDIDOS)]);
-    await reemplazarDetalle(HOJA_MATERIAS,  COLS_MATERIAS,  id, filasM);
-    await reemplazarDetalle(HOJA_TRAZAS,    COLS_TRAZAS,    id, filasT);
-    await reemplazarDetalle(HOJA_REEMPAQUE, COLS_REEMPAQUE, id, filasR);
-  }), document.querySelector('#modal-editar .modal-footer .btn-primary'), id);
+  const ok = await conBloqueo('Guardando', () => conReintentos(() =>
+    escribirPedidoCompleto(pedidoObj, filasM, filasT, filasR, p)
+  ), document.querySelector('#modal-editar .modal-footer .btn-primary'), id);
   if (!ok) return;   // el modal sigue abierto con lo escrito, y el borrador también
 
   borrarBorrador('e', id);
@@ -4593,18 +4590,23 @@ async function cambiarEstado() {
   }
   if (nuevoEstado === 'CERRADO' && sucioEdit &&
       !confirm('Hay cambios sin guardar en este pedido. Si lo cierras ahora se pierden. ¿Cerrar el pedido de todas formas?')) return;
-  const ok = await conBloqueo(nuevoEstado === 'CERRADO' ? 'Cerrando pedido' : 'Reabriendo pedido', () => conReintentos(async () => {
-    const rowNum = await sheetsFindRow(HOJA_PEDIDOS, 0, id);
-    if (rowNum < 0) throw new Error('no se encontró el pedido en la hoja (¿lo eliminaron desde otro equipo?)');
-    await sheetsUpdate(`${HOJA_PEDIDOS}!${colLetra(COLS_PEDIDOS.indexOf('estado'))}${rowNum}`, [[nuevoEstado]]);
-    await sheetsUpdate(`${HOJA_PEDIDOS}!${colLetra(COLS_PEDIDOS.indexOf('ultima_edicion'))}${rowNum}`, [[new Date().toISOString()]]);
-  }), document.querySelector('#modal-editar .modal-footer .btn-danger'), id);
+  const ok = await conBloqueo(nuevoEstado === 'CERRADO' ? 'Cerrando pedido' : 'Reabriendo pedido', () => conReintentos(() =>
+    cambiarEstadoBase(id, nuevoEstado, p)
+  ), document.querySelector('#modal-editar .modal-footer .btn-danger'), id);
   if (!ok) return;
   borrarBorrador('e', id);
   sucioEdit = false;
   toast(`Pedido marcado como ${nuevoEstado}`, 'success');
   closeModal(true);
   await loadData();
+}
+
+// Cambio de estado en la hoja (la base de datos lo reemplaza más abajo)
+async function cambiarEstadoBase(id, nuevoEstado) {
+  const rowNum = await sheetsFindRow(HOJA_PEDIDOS, 0, id);
+  if (rowNum < 0) throw new Error('no se encontró el pedido en la hoja (¿lo eliminaron desde otro equipo?)');
+  await sheetsUpdate(`${HOJA_PEDIDOS}!${colLetra(COLS_PEDIDOS.indexOf('estado'))}${rowNum}`, [[nuevoEstado]]);
+  await sheetsUpdate(`${HOJA_PEDIDOS}!${colLetra(COLS_PEDIDOS.indexOf('ultima_edicion'))}${rowNum}`, [[new Date().toISOString()]]);
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -4661,13 +4663,22 @@ async function eliminarPedido(id) {
   if (nReemp) detalle.push(nReemp + ' registro(s) de unidades no conformes');
   const msg = '¿Eliminar el pedido de ' + p.cliente + ' — ' + (p.pt_tipo_producto || '') + '?'
     + (detalle.length ? '\nSe eliminarán también ' + detalle.join(', ') + '.' : '')
-    + '\n\nEsta acción no se puede deshacer.';
+    + '\n\nEl pedido deja de aparecer en la página (queda guardado en la base para auditoría).';
   if (!confirm(msg)) return;
 
   // Repetible: cada intento vuelve a ubicar las filas. Si un intento anterior
   // sí borró (y solo se perdió la respuesta), el siguiente ya no encuentra
   // nada y se da por eliminado.
-  const ok = await conBloqueo('Eliminando', () => conReintentos(async () => {
+  const ok = await conBloqueo('Eliminando', () => conReintentos(() => eliminarPedidoBase(id, p)), null, id);
+  if (!ok) return;
+  borrarBorrador('e', id);
+  toast('Pedido eliminado correctamente', 'success');
+  await loadData();
+}
+
+// Eliminar en la hoja (la base de datos lo reemplaza más abajo): repetible,
+// cada intento vuelve a ubicar las filas
+async function eliminarPedidoBase(id) {
     const [pedData, reempData, matData, trzData] = await Promise.all([
       sheetsGet(`${HOJA_PEDIDOS}!A:A`),
       sheetsGet(`${HOJA_REEMPAQUE}!B:B`),
@@ -4704,11 +4715,6 @@ async function eliminarPedido(id) {
       ...borrar(trzSheetId, trzNums),
       ...borrar(pedSheetId, pedNums),
     ]);
-  }), null, id);
-  if (!ok) return;
-  borrarBorrador('e', id);
-  toast('Pedido eliminado correctamente', 'success');
-  await loadData();
 }
 
 // Renumera visualmente los items de un container
@@ -6577,6 +6583,486 @@ window.onload = () => {
     }
   }, 5000);
 };
+</script>
+<script>
+// ════════════════════════════════════════════════════════════════════════
+// BASE DE DATOS FIRESTORE — Seguimiento Producción Mosquera
+// Cada pedido (el corte de un día) es UN documento con todo lo suyo en orden:
+//   pedidos/{id}
+//     datos del pedido y sus totales (mismos nombres de campo de siempre)
+//     materias:     [{ mp_tipo_producto, mp_peso, mp_cantidad_empleada, mp_libras_tajadas, mp_lote_vto }]
+//     trazabilidad: [{ pt_codigo_trazabilidad, pt_color_cinta, pt_lote_vto, pt_cantidad_obtenida,
+//                      pt_codigo_queso, pt_lote_bocadillo }]
+//     reempaques:   [{ cantidad_no_conformes, letra_codigo, vto_real, retal_lb }]
+//     codigos:      códigos impresos (y códigos queso) en mayúscula, para buscarlos
+//   pedidos/{id}/historial/{versión} → cómo quedó en cada versión
+// Así el código impreso queda pegado a su pedido (día de corte, cliente,
+// entrega) y a las materias primas con su lote, en un solo guardado.
+// Las reglas exigen versión +1, quién y cuándo (hora del servidor) y no dejan
+// borrar: eliminar = anular. Sin internet se guarda en el equipo y se envía
+// solo al volver la conexión. Se escuchan en vivo los últimos 60 días de corte.
+// ════════════════════════════════════════════════════════════════════════
+const FB_VERSION = '13.4.0';
+const COL_FS = 'pedidos';
+const DIAS_EN_VIVO = 60;
+const ESPERA_SERVIDOR_MS = 4000;
+let fb = null;
+let docsFS = new Map();          // pedidos de los últimos 60 días (en vivo)
+let viejosFS = new Map();        // pedidos anteriores, si se pidió "Cargar todo"
+let escuchaFS = null, primeraCarga = null, desdeFS = '', historialCompleto = false, avisoPendiente = false;
+
+const hayFirestore = () => !!window.FIREBASE_PRODUCCION && typeof DEMO_DB === 'undefined';
+const COPIA_HOJA = /-pruebas$/.test(window.FIREBASE_PRODUCCION?.projectId || '');
+
+// Lo que había para la hoja queda para la demo y para la copia en pruebas
+const hoja = { loadData, escribirPedidoCompleto, cambiarEstadoBase, eliminarPedidoBase, subirFallos };
+
+const NUM_PEDIDO = ['mp_cantidad_oc', 'mp_cantidad_empleada', 'mp_libras_tajadas', 'pt_peso',
+  'pt_cantidad_obtenida', 'pt_libras_entregadas', 'pt_retal_lb', 'pt_pct_retal', 'pt_diferencia',
+  'pt_pct_diferencia', 'pt_cantidad_sobrante', 'pt_retal_bocadillo_lb'];
+const SELLOS_HOJA = ['id', 'creado_por', 'fecha_creacion', 'ultima_edicion'];
+const CAMPOS_MATERIA = ['mp_tipo_producto', 'mp_peso', 'mp_cantidad_empleada', 'mp_libras_tajadas', 'mp_lote_vto'];
+const NUM_MATERIA = ['mp_peso', 'mp_cantidad_empleada', 'mp_libras_tajadas'];
+const CAMPOS_TRAZA = ['pt_codigo_trazabilidad', 'pt_color_cinta', 'pt_lote_vto', 'pt_cantidad_obtenida',
+  'pt_codigo_queso', 'pt_lote_bocadillo'];
+const NUM_TRAZA = ['pt_cantidad_obtenida'];
+const CAMPOS_REEMPAQUE = ['cantidad_no_conformes', 'letra_codigo', 'vto_real', 'retal_lb'];
+const NUM_REEMPAQUE = ['cantidad_no_conformes', 'retal_lb'];
+
+const yo = () => String(userInfo?.email || '').toLowerCase();
+const tokenGoogleVigente = () => !!accessToken && Date.now() < tokenExpiresAt - 60000;
+// Número o vacío (null en la base): nunca texto en un campo numérico
+function aNum(v) { const n = parseColNumber(v); return n === '' || n == null || isNaN(n) ? null : Number(n); }
+function aTxt(v) { return v == null ? '' : String(v); }
+function deNum(v) { return v == null ? '' : v; }
+
+async function iniciarFirebase() {
+  if (fb) return fb;
+  const base = `https://www.gstatic.com/firebasejs/${FB_VERSION}/`;
+  const [M, A, F] = await Promise.all([
+    import(base + 'firebase-app.js'), import(base + 'firebase-auth.js'), import(base + 'firebase-firestore.js')]);
+  const app = M.initializeApp(window.FIREBASE_PRODUCCION);
+  const auth = A.getAuth(app);
+  let db;
+  try {
+    db = F.initializeFirestore(app, { localCache: F.persistentLocalCache({ tabManager: F.persistentMultipleTabManager() }) });
+  } catch (e) {
+    console.warn('Sin almacenamiento en el equipo para Firestore:', e);
+    db = F.getFirestore(app);
+  }
+  fb = { app, auth, db, A, F };
+  return fb;
+}
+
+// Firebase reutiliza el permiso de Google con el que ya se entró a la página
+async function entrarFirebase() {
+  const { auth, A } = await iniciarFirebase();
+  await auth.authStateReady();
+  if (auth.currentUser && String(auth.currentUser.email).toLowerCase() === yo()) return;
+  if (auth.currentUser) await A.signOut(auth);
+  if (!(await asegurarTokenVigente())) throw new Error('no hay permiso de Google vigente');
+  await A.signInWithCredential(auth, A.GoogleAuthProvider.credential(null, accessToken));
+}
+
+async function salirFirebase() {
+  if (escuchaFS) { escuchaFS(); escuchaFS = null; }
+  primeraCarga = null; docsFS = new Map(); viejosFS = new Map(); historialCompleto = false;
+  if (fb?.auth?.currentUser) { try { await fb.A.signOut(fb.auth); } catch (_) {} }
+}
+
+const isoDe = ts => {
+  if (!ts) return '';
+  const d = typeof ts.toDate === 'function' ? ts.toDate() : new Date(ts);
+  return isNaN(d) ? '' : d.toISOString();
+};
+
+// ── Pantalla → documento ─────────────────────────────────────────────────
+function docDePedido(ped, filasM, filasT, filasR) {
+  const d = {};
+  COLS_PEDIDOS.forEach(k => {
+    if (SELLOS_HOJA.includes(k)) return;
+    d[k] = NUM_PEDIDO.includes(k) ? aNum(ped[k]) : aTxt(ped[k]);
+  });
+  d.estado = ped.estado === 'CERRADO' ? 'CERRADO' : 'ABIERTO';
+  const lista = (filas, campos, nums) => (filas || []).map(f => {
+    const o = {};
+    campos.forEach(k => { o[k] = nums.includes(k) ? aNum(f[k]) : aTxt(f[k]); });
+    return o;
+  });
+  d.materias = lista(filasM, CAMPOS_MATERIA, NUM_MATERIA);
+  d.trazabilidad = lista(filasT, CAMPOS_TRAZA, NUM_TRAZA);
+  d.reempaques = lista(filasR, CAMPOS_REEMPAQUE, NUM_REEMPAQUE);
+  const cods = new Set();
+  d.trazabilidad.forEach(t => [t.pt_codigo_trazabilidad, t.pt_codigo_queso].forEach(c => {
+    const s = String(c || '').trim().toUpperCase(); if (s) cods.add(s);
+  }));
+  String(ped.pt_codigo_trazabilidad || '').split('•').forEach(c => {   // pedidos sin filas de trazabilidad
+    const s = c.trim().toUpperCase(); if (s) cods.add(s);
+  });
+  d.codigos = [...cods];
+  return d;
+}
+
+// ── Documento → lo que usa la página (las mismas filas que daba la hoja) ──
+function filasDeDoc(id, x) {
+  const o = x.migrado ? (x.origen || {}) : {};
+  const p = { id };
+  COLS_PEDIDOS.forEach(k => {
+    if (SELLOS_HOJA.includes(k)) return;
+    p[k] = NUM_PEDIDO.includes(k) ? deNum(x[k]) : aTxt(x[k]);
+  });
+  p.estado = x.estado || 'ABIERTO';
+  p.creado_por = o.creado_por || x.creado_por || '';
+  p.fecha_creacion = o.fecha_creacion || isoDe(x.creado_en);
+  p.ultima_edicion = x.migrado && x.version === 1 ? (o.ultima_edicion || isoDe(x.editado_en)) : isoDe(x.editado_en);
+  p.version = x.version || 0;
+  const fr = p.ultima_edicion;
+  const filas = (lista, campos, nums, pref, idCampo) => (lista || []).map((f, i) => {
+    const r = { [idCampo]: id + pref + (i + 1), id_pedido: id, fecha_reg: fr };
+    campos.forEach(k => { r[k] = nums.includes(k) ? deNum(f[k]) : aTxt(f[k]); });
+    return r;
+  });
+  return {
+    p,
+    m: filas(x.materias, CAMPOS_MATERIA, NUM_MATERIA, '_M', 'id_materia'),
+    t: filas(x.trazabilidad, CAMPOS_TRAZA, NUM_TRAZA, '_T', 'id_traza'),
+    r: filas(x.reempaques, CAMPOS_REEMPAQUE, NUM_REEMPAQUE, '_R', 'id_reempaque'),
+  };
+}
+
+function reconstruir() {
+  const P = [], M = [], T = [], R = [];
+  const todos = new Map([...viejosFS, ...docsFS]);
+  todos.forEach((x, id) => {
+    if (x.anulado) return;
+    const f = filasDeDoc(id, x);
+    P.push(f.p); M.push(...f.m); T.push(...f.t); R.push(...f.r);
+  });
+  pedidos = P; materias = M; trazas = T; reempaques = R;
+}
+
+function mensajeFS(e) {
+  if (e?.code === 'permission-denied') return 'no tienes permiso para este cambio o el pedido cambió mientras tanto (pulsa Actualizar)';
+  if (e?.code === 'unavailable') return 'sin conexión con la base de datos';
+  return e?.message || String(e);
+}
+
+// Espera la confirmación del servidor. Sin internet, el cambio ya quedó en el
+// equipo: se avisa y se sigue; cuando llegue, se confirma (o se avisa si falló).
+async function confirmar(lote, alLlegar) {
+  const envio = lote.commit();
+  let r;
+  try {
+    r = await Promise.race([envio.then(() => 'ok'), esperar(ESPERA_SERVIDOR_MS).then(() => 'equipo')]);
+  } catch (e) { throw new Error(mensajeFS(e)); }
+  if (r === 'equipo') {
+    envio.then(() => { alLlegar?.(); estadoConexion(); toast('Los cambios guardados sin internet ya llegaron a la base de datos.', 'success'); })
+      .catch(e => toast('Un cambio guardado sin internet fue rechazado por la base de datos: ' + mensajeFS(e) + '. Revisa el pedido y vuelve a guardarlo.', 'error'));
+    avisoPendiente = true;
+    setTimeout(() => toast('Sin internet: el pedido quedó guardado en este equipo y se enviará solo al volver la conexión. No borres los datos del navegador.', 'success'), 600);
+    return false;
+  }
+  alLlegar?.();
+  return true;
+}
+
+// Lee el pedido del servidor; si no responde, el que está en el equipo
+async function leerDoc(id) {
+  const { db, F } = await iniciarFirebase();
+  const ref = F.doc(db, COL_FS, id);
+  try { return await conPlazo(F.getDoc(ref), null, 8000); }
+  catch (_) { try { return await F.getDocFromCache(ref); } catch (__) { return null; } }
+}
+
+// Una versión nueva del pedido + su foto en el historial, en un solo lote
+function loteVersion(id, campos, versionAnterior, accion) {
+  const { db, F } = fb;
+  const v = versionAnterior + 1;
+  const ref = F.doc(db, COL_FS, id);
+  const ahora = F.serverTimestamp();
+  const lote = F.writeBatch(db);
+  const sellos = { version: v, editado_por: yo(), editado_en: ahora };
+  if (versionAnterior === 0) lote.set(ref, { ...campos, ...sellos, anulado: false, creado_por: yo(), creado_en: ahora });
+  else lote.update(ref, { ...campos, ...sellos });
+  const foto = {};
+  Object.entries(campos).forEach(([k, val]) => { if (!(val instanceof F.FieldValue)) foto[k] = val; });
+  lote.set(F.doc(db, COL_FS, id, 'historial', String(v)), { quien: yo(), cuando: ahora, accion, datos: foto });
+  return lote;
+}
+
+// Copia a la hoja de PRUEBAS (solo para comparar): nunca detiene nada
+function copiarAHoja(tarea, etiqueta, id) {
+  if (!COPIA_HOJA || !tokenGoogleVigente()) return;
+  setTimeout(async () => {
+    try { await tarea(); }
+    catch (e) { console.warn('Copia a la hoja:', e); registrarFallo('Copia hoja: ' + etiqueta, 'ERROR', 0, e.message, id); }
+  }, 0);
+}
+
+function horaDe(ts) {
+  const d = ts?.toDate ? ts.toDate() : null;
+  return d ? d.toLocaleString('es-CO', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : '';
+}
+
+// ── Guardar (nuevo o edición) ────────────────────────────────────────────
+// previo: el pedido como estaba al abrirlo (para saber si otro lo cambió)
+escribirPedidoCompleto = async function (ped, filasM, filasT, filasR, previo) {
+  if (!hayFirestore()) return hoja.escribirPedidoCompleto(ped, filasM, filasT, filasR);
+  const s = await leerDoc(ped.id);
+  const x = s?.exists() ? s.data() : null;
+  if (previo && !x) throw new Error('el pedido ya no está en la base de datos (¿lo eliminaron desde otro equipo?). Pulsa Actualizar');
+  if (x?.anulado) throw new Error('el pedido fue eliminado desde otro equipo. Pulsa Actualizar');
+  if (x && x.estado === 'CERRADO' && !isAdmin()) throw new Error('el pedido ya está cerrado. Pulsa Actualizar');
+  if (x && previo && (previo.version || 0) !== x.version)
+    throw new Error(`${x.editado_por || 'otra persona'} guardó cambios en este pedido (${horaDe(x.editado_en)}) mientras lo tenías abierto. ` +
+      'Tus cambios siguen en pantalla: anótalos, cierra, pulsa Actualizar y vuelve a hacerlos sobre lo último');
+  const campos = docDePedido({ ...ped, estado: x ? x.estado : 'ABIERTO' }, filasM, filasT, filasR);
+  const lote = loteVersion(ped.id, campos, x?.version || 0, x ? 'editar' : 'crear');
+  const enServidor = await confirmar(lote, () => copiarAHoja(
+    () => hoja.escribirPedidoCompleto(ped, filasM, filasT, filasR), 'guardar', ped.id));
+  if (!enServidor) mantenerBorrador = true;
+};
+
+// El borrador se borra solo cuando el guardado llegó al servidor
+let mantenerBorrador = false;
+const borrarBorradorHoja = borrarBorrador;
+borrarBorrador = function (pref, id) {
+  if (!mantenerBorrador) return borrarBorradorHoja(pref, id);
+  mantenerBorrador = false;
+  clearTimeout(_tBorrador[pref]);
+};
+
+// ── Cerrar / reabrir ─────────────────────────────────────────────────────
+cambiarEstadoBase = async function (id, nuevoEstado, previo) {
+  if (!hayFirestore()) return hoja.cambiarEstadoBase(id, nuevoEstado, previo);
+  const s = await leerDoc(id);
+  if (!s?.exists()) throw new Error('el pedido ya no está en la base de datos. Pulsa Actualizar');
+  const x = s.data();
+  if (x.anulado) throw new Error('el pedido fue eliminado desde otro equipo. Pulsa Actualizar');
+  if (x.estado === nuevoEstado) return;
+  const lote = loteVersion(id, { estado: nuevoEstado }, x.version, nuevoEstado === 'CERRADO' ? 'cerrar' : 'reabrir');
+  await confirmar(lote, () => copiarAHoja(() => hoja.cambiarEstadoBase(id, nuevoEstado, previo), 'estado', id));
+};
+
+// ── Eliminar = anular (el pedido sigue en la base, oculto) ───────────────
+eliminarPedidoBase = async function (id, previo) {
+  if (!hayFirestore()) return hoja.eliminarPedidoBase(id, previo);
+  const s = await leerDoc(id);
+  if (!s?.exists()) return;
+  const x = s.data();
+  if (x.anulado) return;
+  if (x.estado === 'CERRADO' && !isAdmin()) throw new Error('el pedido ya está cerrado: solo un administrador puede eliminarlo');
+  const lote = loteVersion(id, { anulado: true, anulado_por: yo(), anulado_en: fb.F.serverTimestamp() }, x.version, 'anular');
+  await confirmar(lote, () => copiarAHoja(() => hoja.eliminarPedidoBase(id, previo), 'eliminar', id));
+};
+
+// ── Carga en vivo ────────────────────────────────────────────────────────
+let ultimoFromCache = false, tPintar = null;
+function estadoConexion(meta) {
+  if (meta) ultimoFromCache = meta.fromCache;
+  const st = document.getElementById('sync-status');
+  if (!st || guardando) return;
+  const hora = new Date().toLocaleTimeString('es-CO', { hour: '2-digit', minute: '2-digit' });
+  const pend = meta?.hasPendingWrites || avisoPendiente;
+  st.textContent = ultimoFromCache || navigator.onLine === false
+    ? (pend ? 'Sin conexión · cambios guardados en el equipo, se envían al volver internet' : 'Sin conexión · mostrando lo guardado en el equipo')
+    : (pend ? 'Enviando cambios...' : 'En línea · actualizado ' + hora);
+  if (!pend) avisoPendiente = false;
+  pintarAlcance();
+}
+
+// "Últimos 60 días · Cargar todo" junto al estado de conexión
+function pintarAlcance() {
+  let el = document.getElementById('fs-alcance');
+  const st = document.getElementById('sync-status');
+  if (!st) return;
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'fs-alcance';
+    el.style.cssText = 'font-size:11px;color:var(--text3);display:flex;gap:6px;align-items:center';
+    st.after(el);
+  }
+  el.innerHTML = historialCompleto
+    ? 'Todo el historial cargado'
+    : `Desde ${fmtFecha(desdeFS)} · <a href="#" onclick="cargarHistorialCompleto();return false" style="color:var(--accent-mid);font-weight:700">Cargar todo</a>`;
+}
+
+function pintarVistaActiva() {
+  poblarSelectoresAmpliables();
+  if (document.getElementById('view-historial').classList.contains('active')) renderHistorial();
+  if (document.getElementById('view-resumen').classList.contains('active')) renderResumen();
+  if (document.getElementById('view-cintas').classList.contains('active')) renderCintas();
+  if (document.getElementById('view-dashboard').classList.contains('active')) renderDashboard();
+}
+
+function escuchar() {
+  if (primeraCarga) return primeraCarga;
+  const { db, F } = fb;
+  desdeFS = sumarDiasISO(hoyLocalISO(), -DIAS_EN_VIVO);
+  primeraCarga = new Promise((resolve, reject) => {
+    let primera = true;
+    escuchaFS = F.onSnapshot(F.query(F.collection(db, COL_FS), F.where('fecha_corte', '>=', desdeFS)),
+      { includeMetadataChanges: true },
+      snap => {
+        snap.docChanges().forEach(c => {
+          if (c.type === 'removed') docsFS.delete(c.doc.id);
+          else docsFS.set(c.doc.id, c.doc.data({ serverTimestamps: 'estimate' }));
+        });
+        estadoConexion(snap.metadata);
+        if (primera) { primera = false; resolve(); return; }
+        if (!snap.docChanges().length) return;
+        clearTimeout(tPintar);
+        tPintar = setTimeout(() => { reconstruir(); pintarVistaActiva(); }, 300);
+      },
+      e => {
+        console.error(e);
+        primeraCarga = null; escuchaFS = null;
+        if (primera) { primera = false; reject(e); }
+        else setSyncStatus('Se perdió la conexión con la base de datos · pulsa Actualizar');
+      });
+  });
+  return primeraCarga;
+}
+
+loadData = async function () {
+  if (!hayFirestore()) return hoja.loadData();
+  if (!escuchaFS) setSyncStatus('Cargando...');
+  try {
+    await entrarFirebase();
+    await escuchar();
+    if (historialCompleto) await traerViejos();
+    reconstruir();
+    pintarVistaActiva();
+    estadoConexion();
+    if (!guardando) subirFallos();
+  } catch (e) {
+    console.error(e);
+    setSyncStatus('Error al cargar');
+    const msg = e?.code === 'permission-denied'
+      ? 'tu correo no tiene acceso a la base de datos de producción. Pide al administrador que te agregue'
+      : String(e?.code || '').startsWith('auth/') ? 'Firebase no aceptó el inicio de sesión (' + e.code + ')' : mensajeFS(e);
+    registrarFallo('Cargando', 'ERROR', 0, msg);
+    toast('No se pudo leer la base de datos: ' + msg, 'error');
+  }
+};
+
+// Pedidos anteriores a los 60 días: se traen una vez (no quedan en vivo)
+async function traerViejos() {
+  const { db, F } = fb;
+  const snap = await F.getDocs(F.query(F.collection(db, COL_FS), F.where('fecha_corte', '<', desdeFS)));
+  viejosFS = new Map(snap.docs.map(d => [d.id, d.data({ serverTimestamps: 'estimate' })]));
+}
+async function cargarHistorialCompleto() {
+  if (!hayFirestore() || historialCompleto) return;
+  setSyncStatus('Cargando todo el historial...');
+  try {
+    await traerViejos();
+    historialCompleto = true;
+    reconstruir();
+    pintarVistaActiva();
+  } catch (e) { toast('No se pudo cargar el historial: ' + mensajeFS(e), 'error'); }
+  estadoConexion();
+}
+
+// Los fallos de conexión van a la base (colección fallos_conexion)
+subirFallos = async function () {
+  if (!hayFirestore()) return hoja.subirFallos();
+  if (subiendoFallos || !fb?.auth?.currentUser) return;
+  const lista = leerFallos();
+  if (!lista.length) return;
+  subiendoFallos = true;
+  try {
+    const { db, F } = fb;
+    const lote = F.writeBatch(db);
+    lista.slice(0, 200).forEach(x => lote.set(F.doc(F.collection(db, 'fallos_conexion')),
+      { ...x, usuario: yo(), recibido: F.serverTimestamp() }));
+    lote.commit().catch(e => console.warn('Fallos de conexión rechazados:', e.message));
+    localStorage.setItem(CLAVE_FALLOS, JSON.stringify(leerFallos().slice(lista.length)));
+  } catch (e) { console.warn('No se pudo subir el registro de fallos:', e.message); }
+  finally { subiendoFallos = false; }
+};
+
+// Al cerrar sesión de la página también se cierra la de Firebase
+const forzarLogoutHoja = forzarLogout;
+forzarLogout = function (...a) { salirFirebase(); return forzarLogoutHoja(...a); };
+window.addEventListener('online', () => estadoConexion());
+window.addEventListener('offline', () => estadoConexion());
+
+// ════════════════════════════════════════════════════════════════════════
+// TRAER LOS PEDIDOS DE LA HOJA (migración, solo administradores)
+// Lee las cuatro hojas y crea en la base cada pedido que todavía no esté,
+// con sus materias, códigos y reempaques. Queda migrado = true y en 'origen'
+// el usuario y las fechas originales. Se puede repetir: lo que ya está no se toca.
+// ════════════════════════════════════════════════════════════════════════
+async function migrarDesdeHoja() {
+  if (!hayFirestore() || !isAdmin()) return toast('Solo un administrador puede traer los pedidos de la hoja.', 'error');
+  setSyncStatus('Leyendo la hoja...');
+  try { await hoja.loadData(); }   // llena pedidos/materias/trazas/reempaques desde la hoja
+  catch (e) { return toast('No se pudo leer la hoja: ' + e.message, 'error'); }
+  const P = pedidos.slice(), M = materias.slice(), T = trazas.slice(), R = reempaques.slice();
+  const porId = (lista) => { const o = {}; lista.forEach(f => (o[f.id_pedido] ??= []).push(f)); return o; };
+  const mPor = porId(M), tPor = porId(T), rPor = porId(R);
+  const orden = (a, b) => String(a.id_materia || a.id_traza || a.id_reempaque).localeCompare(String(b.id_materia || b.id_traza || b.id_reempaque), 'es', { numeric: true });
+  if (!confirm(`La hoja tiene ${P.length} pedidos (${M.length} materias, ${T.length} códigos, ${R.length} reempaques).\n\n` +
+               'Se traerán a la base de datos los que todavía no estén (los que ya están no se tocan).\n\n¿Continuar?')) { await loadData(); return; }
+  const { db, F } = fb;
+  let hechos = 0, yaEstaban = 0, i = 0;
+  const errores = [];
+  const uno = async p => {
+    const ref = F.doc(db, COL_FS, p.id);
+    if ((await F.getDoc(ref)).exists()) { yaEstaban++; return; }
+    const campos = docDePedido(p, (mPor[p.id] || []).sort(orden), (tPor[p.id] || []).sort(orden), (rPor[p.id] || []).sort(orden));
+    campos.migrado = true;
+    campos.origen = { creado_por: aTxt(p.creado_por), fecha_creacion: aTxt(p.fecha_creacion),
+                      ultima_edicion: aTxt(p.ultima_edicion), estado_hoja: aTxt(p.estado) };
+    const ahora = F.serverTimestamp();
+    const lote = F.writeBatch(db);
+    lote.set(ref, { ...campos, version: 1, anulado: false, creado_por: yo(), creado_en: ahora, editado_por: yo(), editado_en: ahora });
+    lote.set(F.doc(db, COL_FS, p.id, 'historial', '1'), { quien: yo(), cuando: ahora, accion: 'migrar desde la hoja', datos: campos });
+    await lote.commit();
+    hechos++;
+  };
+  const trabajador = async () => {
+    while (i < P.length) {
+      const p = P[i++];
+      try { await uno(p); } catch (e) { errores.push(`${p.id} (${p.fecha_corte} ${p.cliente}): ${mensajeFS(e)}`); }
+      setSyncStatus(`Trayendo de la hoja... ${hechos + yaEstaban + errores.length} de ${P.length}`);
+    }
+  };
+  await Promise.all([trabajador(), trabajador(), trabajador(), trabajador()]);
+  window.__mig = { hechos, yaEstaban, errores };
+  console.log('Migración:', window.__mig);
+  await loadData();
+  alert(`Listo.\n\nTraídos: ${hechos}\nYa estaban: ${yaEstaban}\nNo se pudieron traer: ${errores.length}` +
+        (errores.length ? '\n\n' + errores.slice(0, 12).join('\n') + (errores.length > 12 ? `\n… y ${errores.length - 12} más (ver consola)` : '') : ''));
+}
+
+// Botón "Traer de la hoja": solo administradores y solo mientras la
+// configuración lo permita (firebase-config.js → migracion: true)
+function pintarBotonMigrar() {
+  if (!hayFirestore() || !window.FIREBASE_PRODUCCION?.migracion) return;
+  let b = document.getElementById('btn-migrar');
+  if (!b) {
+    b = document.createElement('button');
+    b.id = 'btn-migrar'; b.className = 'btn btn-sm';
+    b.textContent = 'Traer de la hoja';
+    b.title = 'Solo administradores: crea en la base los pedidos de la hoja que todavía no estén';
+    b.onclick = migrarDesdeHoja;
+    document.querySelector('.topbar-right')?.prepend(b);
+  }
+  b.style.display = isAdmin() ? '' : 'none';
+}
+setInterval(pintarBotonMigrar, 2000);
+
+// Letrero fijo cuando la página apunta al proyecto de pruebas
+if (COPIA_HOJA) {
+  const l = document.createElement('div');
+  l.textContent = 'AMBIENTE DE PRUEBAS · lo que se guarde aquí no es real';
+  l.style.cssText = 'position:fixed;top:0;left:50%;transform:translateX(-50%);z-index:9999;background:#b45309;color:#fff;' +
+    'font:600 12px/1 "Plus Jakarta Sans",sans-serif;padding:6px 14px;border-radius:0 0 8px 8px;pointer-events:none;letter-spacing:.3px';
+  document.body.appendChild(l);
+}
+
 </script>
 
 <!-- ══════════════════════════════════════════════════════════════
