@@ -1494,7 +1494,7 @@ input[type=number]::-webkit-inner-spin-button { -webkit-appearance: none; margin
           <div class="form-grid form-grid-3 section-gap">
             <div class="field">
               <label>Tipo de producto obtenido</label>
-              <select id="f-pt-tipo" onchange="actualizarCampoBocadillo('f')"></select>
+              <select id="f-pt-tipo" data-resumen onchange="actualizarCampoBocadillo('f')"></select>
             </div>
             <div class="field">
               <label>Presentación</label>
@@ -2433,6 +2433,7 @@ function ocultarAvisoToque() {
 // avisa con un botón "Actualizar"; si no hay nada sin guardar, también se
 // recarga sola la próxima vez que la persona vuelva a la página.
 const VIGILAR_VERSION_MS = 5 * 60 * 1000;
+const VERSION_PAGINA = 'aa4201ca1076';   // se calcula al armar la página (huella del contenido)
 let firmaVersion = null, versionNueva = false, revisandoVersion = false;
 
 function archivosPropios() {
@@ -2475,6 +2476,12 @@ async function revisarVersion() {
     // Solo se comparan los archivos que tienen marca en los dos lados
     const cambio = Object.keys(actual).some(p => actual[p] && firmaVersion[p] && actual[p] !== firmaVersion[p]);
     if (!cambio) return;
+    // ¿Cambió el contenido de la página o solo se volvió a publicar el repositorio?
+    try {
+      const txt = await (await fetch(location.pathname, { cache: 'no-store' })).text();
+      const m = txt.match(/const VERSION_PAGINA = '([0-9a-f]+)'/);
+      if (m && m[1] === VERSION_PAGINA) { firmaVersion = actual; return; }
+    } catch (e) { return; }
     versionNueva = true;
     // La versión nueva queda en el caché para que la recarga la use
     await Promise.all(archivosPropios().map(p => fetch(p, { cache: 'reload' }).catch(() => null)));
@@ -2968,7 +2975,7 @@ function addMateriaRow(pref, data) {
     <div class="cinta-num"></div>
     <div class="field">
       <label>Tipo de producto</label>
-      <select class="mp-tipo" title="Tipo de materia prima" onchange="recalcularDetalle('${pref}')">${optionsHTMLCorto(LISTA_MP_TIPOS, data?.mp_tipo_producto)}</select>
+      <select class="mp-tipo" data-resumen title="Tipo de materia prima" onchange="recalcularDetalle('${pref}')">${optionsHTMLCorto(LISTA_MP_TIPOS, data?.mp_tipo_producto)}</select>
     </div>
     <div class="field">
       <label>Peso (Gr)</label>
@@ -3554,6 +3561,7 @@ function ponerValor(el, v) {
     el.insertBefore(opt, nuevo || null);
   }
   el.value = v;
+  if (el.tagName === 'SELECT' && el.hasAttribute('data-resumen')) listaCorta(el);
 }
 
 function aplicarFoto(pref, foto) {
@@ -4181,13 +4189,30 @@ const RANGO_FECHA = 'min="2025-01-01" max="2027-12-31"';
 
 // Igual que optionsHTML pero mostrando el nombre corto. El value (lo que se
 // guarda) sigue siendo el nombre completo.
+// Tipo de queso (igual que en Formatos): al abrir la lista se ven los nombres
+// completos y, ya elegido, solo la parte que los distingue (DOBLE CREMA, PERA…).
+// El valor que se guarda siempre es el nombre completo.
 function optionsHTMLCorto(lista, seleccionado) {
   const sel = String(seleccionado ?? '');
   return '<option value="">Seleccionar...</option>' + lista.map(v => {
-    const s = String(v);
-    return `<option value="${esc(s)}"${s === sel ? ' selected' : ''}>${esc(nombreCorto(s))}</option>`;
+    const s = String(v), corto = nombreQueso(s);
+    return `<option value="${esc(s)}"${s === sel ? ' selected' : ''} title="${esc(s)}" data-largo="${esc(s)}" data-corto="${esc(corto)}">${esc(s === sel ? corto : s)}</option>`;
   }).join('');
 }
+// "QUESO FRESCO VARIEDADES: SEMIGRASO SEMIDURO PERA" → "PERA" (lo mismo que Formatos)
+function nombreQueso(v) {
+  const s = String(v || '');
+  const m = s.match(/^QUESO FRESCO VARIEDADES:\s*SEMIGRASO\s+SEMI(?:BLANDO|DURO)\s+(.+)$/);
+  return m ? m[1] : nombreCorto(s);
+}
+function listaLarga(sel) { [...sel.options].forEach(o => { if (o.dataset.largo) o.textContent = o.dataset.largo; }); }
+function listaCorta(sel) { [...sel.options].forEach(o => { if (o.dataset.largo) o.textContent = o.selected ? o.dataset.corto : o.dataset.largo; }); }
+['pointerdown', 'focusin', 'keydown'].forEach(ev => document.addEventListener(ev, e => {
+  const s = e.target.closest?.('select[data-resumen]'); if (s) listaLarga(s);
+}, true));
+['change', 'focusout'].forEach(ev => document.addEventListener(ev, e => {
+  const s = e.target.closest?.('select[data-resumen]'); if (s) listaCorta(s);
+}));
 
 // ── Selectores que admiten valores nuevos (cliente y responsable) ──
 // La lista base son las constantes MÁS lo que ya exista en los pedidos
@@ -4273,7 +4298,7 @@ function poblarSelectoresAmpliables() {
 
   SELECTORES_FIJOS.forEach(([id, lista]) => {
     const el = document.getElementById(id);
-    if (el) el.innerHTML = optionsHTML(lista(), el.value);
+    if (el) el.innerHTML = (el.hasAttribute('data-resumen') ? optionsHTMLCorto : optionsHTML)(lista(), el.value);
   });
   actualizarCampoBocadillo('f');
 }
@@ -4343,7 +4368,7 @@ function abrirEditar(id) {
     <div class="divider" style="margin:14px 0 10px"></div>
     <div style="${SUBT}">Información de producto terminado (cortado y/o sellado)</div>
     <div class="form-grid form-grid-3 section-gap">
-      <div class="field"><label>Tipo de producto obtenido</label><select id="e-pt-tipo" onchange="actualizarCampoBocadillo('e')">${optionsHTML(LISTA_PT_TIPOS, p.pt_tipo_producto)}</select></div>
+      <div class="field"><label>Tipo de producto obtenido</label><select id="e-pt-tipo" data-resumen onchange="actualizarCampoBocadillo('e')">${optionsHTMLCorto(LISTA_PT_TIPOS, p.pt_tipo_producto)}</select></div>
       <div class="field"><label>Presentación</label><select id="e-pt-pres">${optionsHTML(LISTA_PRESENTACIONES, p.pt_presentacion)}</select></div>
       <div class="field"><label>Peso (Gr)</label><select id="e-pt-peso" onchange="calcularCamposEdit()">${optionsHTML(LISTA_PT_PESOS, p.pt_peso)}</select></div>
     </div>
@@ -6754,7 +6779,7 @@ async function confirmar(lote, alLlegar) {
   const envio = lote.commit();
   let r;
   try {
-    r = await Promise.race([envio.then(() => 'ok'), esperar(ESPERA_SERVIDOR_MS).then(() => 'equipo')]);
+    r = await Promise.race([envio.then(() => 'ok'), esperar(navigator.onLine === false ? 800 : ESPERA_SERVIDOR_MS).then(() => 'equipo')]);
   } catch (e) { throw new Error(mensajeFS(e)); }
   if (r === 'equipo') {
     envio.then(() => { alLlegar?.(); estadoConexion(); toast('Los cambios guardados sin internet ya llegaron a la base de datos.', 'success'); })
@@ -6771,7 +6796,9 @@ async function confirmar(lote, alLlegar) {
 async function leerDoc(id) {
   const { db, F } = await iniciarFirebase();
   const ref = F.doc(db, COL_FS, id);
-  try { return await conPlazo(F.getDoc(ref), null, 8000); }
+  // Sin internet no se espera al servidor: se usa de una vez lo del equipo
+  if (navigator.onLine === false) { try { return await F.getDocFromCache(ref); } catch (_) { return null; } }
+  try { return await conPlazo(F.getDoc(ref), null, 5000); }
   catch (_) { try { return await F.getDocFromCache(ref); } catch (__) { return null; } }
 }
 
